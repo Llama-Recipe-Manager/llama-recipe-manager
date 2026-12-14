@@ -65,7 +65,7 @@ libc = "0.2"
 # Used to send Ctrl+Break to the llama-server process group on Windows
 # (the equivalent of SIGTERM for a console child of a GUI parent).
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_System_Console",
     "Win32_Foundation",
 ] }
