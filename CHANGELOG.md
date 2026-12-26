@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **INI preset import**: import `llama-server --models-preset` `.ini` files with `[*]` defaults, `{variable}` path expansion, interactive path remapping, and bulk SQLite import. (PR #97)
 - **INI preset export**: export single recipes or all recipes as `llama-server --models-preset` `.ini` files from the sidebar, recipe menu, or command palette. (PR #93)
 
 ## [0.5.0] — 2026-11-18
