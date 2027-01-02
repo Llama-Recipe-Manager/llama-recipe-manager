@@ -3,13 +3,65 @@
 //! Keys within a preset section correspond to llama-server arguments without leading dashes.
 //! Boolean flags default to `true`.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use crate::db::Recipe;
 use crate::process::expand_tilde_pub;
 
 pub const EXTENSION: &str = "ini";
+
+const FORBIDDEN_INI_FLAGS: &[&str] = &[
+    "port",
+    "p",
+    "host",
+    "m",
+    "model",
+    "model-path",
+    "mmproj",
+    "mm",
+    "mmproj-url",
+    "mmu",
+    "log-file",
+    "api-key",
+    "api-key-file",
+    "ssl-cert-file",
+    "ssl-key-file",
+    "hf-token",
+    "hft",
+    "api-prefix",
+    "timeout",
+    "to",
+    "log-verbosity",
+    "lv",
+    "webui",
+    "no-webui",
+    "metrics",
+    "slots",
+    "no-slots",
+];
+
+const SHORT_FLAGS: &[&str] = &["c", "t", "b", "n", "ngl", "np"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedIniPreset {
+    pub name: String,
+    pub description: String,
+    pub model_path: String,
+    pub mmproj_path: String,
+    pub command: String,
+    pub gpu_info: String,
+    pub tags: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedIniFile {
+    pub presets: Vec<ParsedIniPreset>,
+    pub root_variables: HashMap<String, String>,
+}
 
 /// Appends `.ini` if missing.
 #[must_use]
@@ -25,6 +77,312 @@ pub fn with_ini_extension(path: &str) -> PathBuf {
         name.push(".");
         name.push(EXTENSION);
         PathBuf::from(name)
+    }
+}
+
+/// Replaces all `{var_name}` occurrences in `val` with values from `sym_table`.
+#[must_use]
+pub fn expand_vars(val: &str, sym_table: &HashMap<String, String>) -> String {
+    let mut result = String::with_capacity(val.len());
+    let mut chars = val.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '{' {
+            if let Some(end_rel) = val[i + 1..].find('}') {
+                let end = i + 1 + end_rel;
+                let var_name = &val[i + 1..end];
+                if let Some(replacement) = sym_table.get(var_name) {
+                    result.push_str(replacement);
+                } else {
+                    result.push_str(&val[i..=end]);
+                }
+                while let Some(&(next_i, _)) = chars.peek() {
+                    if next_i <= end {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        result.push(c);
+    }
+    result
+}
+
+#[derive(Debug)]
+struct RawSection {
+    name: String,
+    comments: String,
+    tags_meta: Option<String>,
+    gpu_meta: Option<String>,
+    pairs: Vec<(String, String)>,
+}
+
+#[must_use]
+fn is_variable_key(key: &str) -> bool {
+    key == "llama-root"
+        || key == "llama-cpp-root"
+        || key.ends_with("-root")
+        || key.ends_with("-dir")
+        || key.ends_with("-path")
+}
+
+#[must_use]
+fn extract_placeholder_names(val: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut i = 0;
+    while let Some(start) = val[i..].find('{') {
+        let abs_start = i + start;
+        if let Some(end) = val[abs_start + 1..].find('}') {
+            let abs_end = abs_start + 1 + end;
+            let name = &val[abs_start + 1..abs_end];
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                names.push(name.to_string());
+            }
+            i = abs_end + 1;
+        } else {
+            break;
+        }
+    }
+    names
+}
+
+#[must_use]
+fn maybe_quote(val: &str) -> String {
+    if val.contains(' ') || val.contains('"') || val.contains('\'') {
+        shell_words::quote(val).to_string()
+    } else {
+        val.to_string()
+    }
+}
+
+/// Parses an INI string containing llama-server model presets.
+///
+/// Expands `{var}` placeholders using discovered variables, section overrides,
+/// and optional user-supplied `remaps`.
+pub fn parse_ini_presets(content: &str, remaps: &HashMap<String, String>) -> ParsedIniFile {
+    let mut sections: Vec<RawSection> = Vec::new();
+    let mut current_section: Option<RawSection> = None;
+    let mut accumulated_comments: Vec<String> = Vec::new();
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with(';') || trimmed.starts_with('#') {
+            let comment_text = trimmed.trim_start_matches([';', '#', ' ']);
+            if let Some(ref mut sec) = current_section {
+                if let Some(desc) = comment_text.strip_prefix("description:") {
+                    sec.comments = desc.trim().to_string();
+                    continue;
+                }
+                if let Some(tags) = comment_text.strip_prefix("tags:") {
+                    sec.tags_meta = Some(tags.trim().to_string());
+                    continue;
+                }
+                if let Some(gpu) = comment_text.strip_prefix("gpu:") {
+                    sec.gpu_meta = Some(gpu.trim().to_string());
+                    continue;
+                }
+            }
+            accumulated_comments.push(comment_text.to_string());
+            continue;
+        }
+
+        if let Some(after_open) = trimmed.strip_prefix('[') {
+            if let Some((raw_sec, after_close)) = after_open.split_once(']') {
+                let trailing = after_close.trim();
+                if trailing.is_empty() || trailing.starts_with(';') || trailing.starts_with('#') {
+                    let sec_name = raw_sec.trim();
+                    if !sec_name.is_empty() {
+                        if let Some(prev) = current_section.take() {
+                            sections.push(prev);
+                        }
+                        current_section = Some(RawSection {
+                            name: sec_name.to_string(),
+                            comments: accumulated_comments.join("\n"),
+                            tags_meta: None,
+                            gpu_meta: None,
+                            pairs: Vec::new(),
+                        });
+                        accumulated_comments.clear();
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.split([';', '#']).next().unwrap_or("").trim();
+            if !key.is_empty() {
+                if let Some(ref mut sec) = current_section {
+                    sec.pairs.push((key.to_string(), val.to_string()));
+                }
+            }
+        }
+    }
+
+    if let Some(prev) = current_section {
+        sections.push(prev);
+    }
+
+    // Discover root variables from [*] and other sections
+    let mut global_pairs: Vec<(String, String)> = Vec::new();
+    let mut root_vars: HashMap<String, String> = HashMap::new();
+
+    for sec in &sections {
+        if sec.name == "*" {
+            for (k, v) in &sec.pairs {
+                global_pairs.push((k.clone(), v.clone()));
+                if is_variable_key(k) {
+                    root_vars.insert(k.clone(), v.clone());
+                }
+            }
+        } else {
+            for (k, v) in &sec.pairs {
+                if is_variable_key(k) {
+                    root_vars.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
+    // Scan for any additional {var} references
+    for sec in &sections {
+        for (_, v) in &sec.pairs {
+            for var_name in extract_placeholder_names(v) {
+                root_vars.entry(var_name).or_default();
+            }
+        }
+    }
+
+    // Build preset list
+    let mut presets = Vec::new();
+
+    for sec in &sections {
+        if sec.name == "*" {
+            continue;
+        }
+
+        // Merge global defaults with section pairs
+        let mut sec_dict: HashMap<String, String> = HashMap::new();
+        let mut key_order: Vec<String> = Vec::new();
+
+        for (k, v) in &global_pairs {
+            if !sec_dict.contains_key(k) {
+                key_order.push(k.clone());
+            }
+            sec_dict.insert(k.clone(), v.clone());
+        }
+
+        for (k, v) in &sec.pairs {
+            if !sec_dict.contains_key(k) {
+                key_order.push(k.clone());
+            }
+            sec_dict.insert(k.clone(), v.clone());
+        }
+
+        // Build symbol table for this section
+        let mut sym_table = root_vars.clone();
+        for (k, v) in &sec_dict {
+            if is_variable_key(k) || root_vars.contains_key(k) {
+                sym_table.insert(k.clone(), v.clone());
+            }
+        }
+        for (k, v) in remaps {
+            if !v.is_empty() {
+                sym_table.insert(k.clone(), v.clone());
+            }
+        }
+
+        // Extract model path
+        let Some(raw_model) = sec_dict.get("model") else {
+            continue;
+        };
+        let model_path = expand_vars(raw_model, &sym_table);
+        if model_path.is_empty() {
+            continue;
+        }
+
+        let mmproj_path = sec_dict
+            .get("mmproj")
+            .map(|raw| expand_vars(raw, &sym_table))
+            .unwrap_or_default();
+
+        let mut cmd_parts: Vec<String> = Vec::new();
+        let mut tags_list: Vec<String> = Vec::new();
+
+        if let Some(ref existing_tags) = sec.tags_meta {
+            if !existing_tags.is_empty() {
+                tags_list.push(existing_tags.clone());
+            }
+        }
+        if let Some(runner) = sec_dict.get("runner") {
+            tags_list.push(format!("runner:{runner}"));
+        }
+
+        for k in &key_order {
+            if k == "model" || k == "mmproj" || k == "alias" || k == "runner" {
+                continue;
+            }
+            if is_variable_key(k) || root_vars.contains_key(k) {
+                continue;
+            }
+            if FORBIDDEN_INI_FLAGS.contains(&k.as_str()) {
+                continue;
+            }
+
+            let Some(raw_v) = sec_dict.get(k) else {
+                continue;
+            };
+            let v = expand_vars(raw_v, &sym_table);
+
+            if k == "spec-draft-model" {
+                cmd_parts.push("--model-draft".to_string());
+                cmd_parts.push(maybe_quote(&v));
+                continue;
+            }
+
+            if v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on") {
+                if k == "flash-attn" || k == "fit" || k == "cnv" || k == "reasoning-preserve" {
+                    cmd_parts.push(format!("--{k} {}", v.to_ascii_lowercase()));
+                } else {
+                    cmd_parts.push(format!("--{k}"));
+                }
+            } else if v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") {
+                if k != "mlock" {
+                    cmd_parts.push(format!("--no-{k}"));
+                }
+            } else if SHORT_FLAGS.contains(&k.as_str()) {
+                cmd_parts.push(format!("-{k} {}", maybe_quote(&v)));
+            } else {
+                cmd_parts.push(format!("--{k} {}", maybe_quote(&v)));
+            }
+        }
+
+        let command = cmd_parts.join(" ");
+
+        presets.push(ParsedIniPreset {
+            name: sec.name.clone(),
+            description: sec.comments.clone(),
+            model_path,
+            mmproj_path,
+            command,
+            gpu_info: sec.gpu_meta.clone().unwrap_or_default(),
+            tags: tags_list.join(", "),
+        });
+    }
+
+    ParsedIniFile {
+        presets,
+        root_variables: root_vars,
     }
 }
 
@@ -407,5 +765,100 @@ mod tests {
         assert!(text.contains(&format!("model = {home}/Models/gemma.gguf")));
         assert!(text.contains(&format!("mmproj = {home}/Models/mmproj.gguf")));
         assert!(text.contains(&format!("lora = {home}/Models/adapter.gguf")));
+    }
+
+    #[test]
+    fn parses_ini_with_root_expansion_global_defaults_and_inline_comments() {
+        let ini = r"
+[*]
+llama-root = /opt/models ; base directory
+ngl = 999 # offload all layers
+flash-attn = on
+port = 8080
+
+; Top-level description
+[gemma4] ; trailing section comment
+model = {llama-root}/gemma-4-12b.gguf ; primary model
+mmproj = {llama-root}/mmproj.gguf
+c = 65536 # max context
+";
+        let remaps = HashMap::new();
+        let parsed = parse_ini_presets(ini, &remaps);
+        assert_eq!(parsed.presets.len(), 1);
+        let p = &parsed.presets[0];
+        assert_eq!(p.name, "gemma4");
+        assert_eq!(p.model_path, "/opt/models/gemma-4-12b.gguf");
+        assert_eq!(p.mmproj_path, "/opt/models/mmproj.gguf");
+        assert_eq!(p.description, "Top-level description");
+        assert!(p.command.contains("-ngl 999"));
+        assert!(p.command.contains("-c 65536"));
+        assert!(p.command.contains("--flash-attn on"));
+        assert!(!p.command.contains("8080"));
+    }
+
+    #[test]
+    fn handles_variable_remapping() {
+        let ini = r"
+[*]
+llama-root = /home/user/models
+
+[model1]
+model = {llama-root}/test.gguf
+";
+        let mut remaps = HashMap::new();
+        remaps.insert("llama-root".to_string(), "/media/ssd/models".to_string());
+        let parsed = parse_ini_presets(ini, &remaps);
+        assert_eq!(parsed.presets[0].model_path, "/media/ssd/models/test.gguf");
+    }
+
+    #[test]
+    fn handles_spec_draft_model_and_comments() {
+        let ini = r"
+[*]
+llama-root = /models
+
+; High performance reasoning
+; Fits in 16GB VRAM
+[reasoning-model]
+model = {llama-root}/base.gguf
+spec-draft-model = {llama-root}/draft.gguf
+spec-type = draft-mtp
+temp = 1.0
+runner = diffusion
+";
+        let remaps = HashMap::new();
+        let parsed = parse_ini_presets(ini, &remaps);
+        let p = &parsed.presets[0];
+        assert_eq!(p.name, "reasoning-model");
+        assert!(p.description.contains("High performance reasoning"));
+        assert!(p.description.contains("Fits in 16GB VRAM"));
+        assert!(p.command.contains("--model-draft /models/draft.gguf"));
+        assert!(p.command.contains("--spec-type draft-mtp"));
+        assert!(p.command.contains("--temp 1.0"));
+        assert!(p.tags.contains("runner:diffusion"));
+    }
+
+    #[test]
+    fn roundtrips_exported_multi_recipe_ini_without_comment_bleed() {
+        let first = sample_recipe();
+        let mut second = sample_recipe();
+        second.name = "Qwen3 8B".to_string();
+        second.description = String::new();
+        second.tags = String::new();
+        second.gpu_info = String::new();
+        second.mmproj_path = String::new();
+        second.command = "-c 8192".to_string();
+
+        let exported = all_to_ini(&[first, second]).unwrap();
+        let parsed = parse_ini_presets(&exported, &HashMap::new());
+        assert_eq!(parsed.presets.len(), 2);
+        assert_eq!(parsed.presets[0].name, "Gemma 4 12B");
+        assert_eq!(parsed.presets[0].description, "Fast reasoning model");
+        assert_eq!(parsed.presets[0].tags, "gemma, 12b");
+        assert_eq!(parsed.presets[0].gpu_info, "RTX 4090");
+        assert_eq!(parsed.presets[1].name, "Qwen3 8B");
+        assert_eq!(parsed.presets[1].description, "");
+        assert_eq!(parsed.presets[1].tags, "");
+        assert_eq!(parsed.presets[1].gpu_info, "");
     }
 }
